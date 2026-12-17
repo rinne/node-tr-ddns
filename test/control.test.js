@@ -7,7 +7,7 @@ const net = require('node:net');
 const path = require('node:path');
 const { once } = require('node:events');
 
-const { lib, socketCall, apiCall, tmpDir, freeTcpPort, startCli, runCli, waitFor, captureConsole } = require('./helpers');
+const { lib, socketCall, apiCall, tmpDir, freeTcpPort, startCli, runCli, waitFor, waitForSocket, captureConsole } = require('./helpers');
 
 const { NameDB, ApiCore, ApiServer, ControlServer } = lib;
 
@@ -314,7 +314,7 @@ describe('--control-socket', function() {
 			await h.stop('SIGKILL');
 			fs.rmSync(dir, { recursive: true, force: true });
 		});
-		await waitFor(() => (h.exited || fs.existsSync(sock)));
+		await waitForSocket(sock, h);
 		return { h, dir, cf, sock };
 	}
 

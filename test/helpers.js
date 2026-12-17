@@ -24,42 +24,59 @@ const lib = require(path.join(LIB, 'index.js'));
 const TYPE = Object.assign({}, Packet.TYPE, { HTTPS: 65, SVCB: 64, DS: 43 });
 const RCODE = { NOERROR: 0, FORMERR: 1, SERVFAIL: 2, NXDOMAIN: 3, NOTIMP: 4, REFUSED: 5 };
 
-function freeTcpPort() {
-	return new Promise(function(resolve, reject) {
-		let s = net.createServer();
-		s.once('error', reject);
-		s.listen(0, '127.0.0.1', function() {
-			let port = s.address().port;
-			s.close(function() { resolve(port); });
-		});
+// Ports for the servers that the tests start. A port is found free
+// first and bound by the server later, and in between something else
+// could take it: another test file, as the files run in parallel
+// processes, or any socket bound to port 0 or connecting out, which
+// get their ports from the ephemeral range (32768 and up on Linux,
+// 49152 and up elsewhere). So the ports come from below that range,
+// and each test file takes them from a block of its own, starting at
+// a random place in it so that two runs of the tests at the same time
+// seldom meet. A port that is in use is skipped.
+const PORT_BASE = 20000;
+const PORT_SPAN = 12000;
+const PORT_BLOCK = (function() {
+	let files = fs.readdirSync(__dirname).filter((f) => f.endsWith('.test.js')).sort();
+	let size = Math.floor(PORT_SPAN / Math.max(files.length, 1));
+	let index = Math.max(files.indexOf(path.basename(require.main?.filename ?? '')), 0);
+	return { first: PORT_BASE + (index * size), size: size, next: Math.floor(Math.random() * size) };
+})();
+
+function portIsFree(port, udp) {
+	return new Promise(function(resolve) {
+		let s = udp ? dgram.createSocket('udp4') : net.createServer();
+		s.once('error', function() { resolve(false); });
+		let bound = function() { s.close(function() { resolve(true); }); };
+		if (udp) {
+			s.bind(port, '127.0.0.1', bound);
+		} else {
+			s.listen(port, '127.0.0.1', bound);
+		}
 	});
 }
 
-function freeUdpPort() {
-	return new Promise(function(resolve, reject) {
-		let s = dgram.createSocket('udp4');
-		s.once('error', reject);
-		s.bind(0, '127.0.0.1', function() {
-			let port = s.address().port;
-			s.close(function() { resolve(port); });
-		});
-	});
-}
-
-// A port that is free for both TCP and UDP on the loopback interface.
-async function freePort() {
-	for (let i = 0; i < 50; i++) {
-		let port = await freeTcpPort();
-		let ok = await new Promise(function(resolve) {
-			let s = dgram.createSocket('udp4');
-			s.once('error', function() { resolve(false); });
-			s.bind(port, '127.0.0.1', function() { s.close(function() { resolve(true); }); });
-		});
-		if (ok) {
+async function findPort(tcp, udp) {
+	for (let i = 0; i < PORT_BLOCK.size; i++) {
+		let port = PORT_BLOCK.first + PORT_BLOCK.next;
+		PORT_BLOCK.next = (PORT_BLOCK.next + 1) % PORT_BLOCK.size;
+		if (((! tcp) || await portIsFree(port, false)) && ((! udp) || await portIsFree(port, true))) {
 			return port;
 		}
 	}
 	throw new Error('Unable to find a free port');
+}
+
+function freeTcpPort() {
+	return findPort(true, false);
+}
+
+function freeUdpPort() {
+	return findPort(false, true);
+}
+
+// A port that is free for both TCP and UDP on the loopback interface.
+function freePort() {
+	return findPort(true, true);
 }
 
 function buildQuery(name, type, opts) {
@@ -78,19 +95,37 @@ function buildQuery(name, type, opts) {
 	return p.toBuffer();
 }
 
+// The time a query waits for its answer unless told otherwise. A test
+// that expects an answer leaves it at that, as a busy machine can be
+// slow to answer; a test that expects silence gives a short timeout.
+const ANSWER_TIMEOUT_MS = 5000;
+
 // Sends a datagram and resolves to the raw response, or to null when
-// nothing arrives within the timeout.
-function udpExchange(port, buffer, timeoutMs, address) {
+// nothing arrives within the timeout or before signal aborts.
+function udpExchange(port, buffer, timeoutMs, address, signal) {
 	return new Promise(function(resolve, reject) {
 		let s = dgram.createSocket((address && address.includes(':')) ? 'udp6' : 'udp4');
-		let timer = setTimeout(function() { s.close(); resolve(null); }, timeoutMs ?? 400);
-		s.once('error', function(e) { clearTimeout(timer); s.close(); reject(e); });
-		s.once('message', function(m) { clearTimeout(timer); s.close(); resolve(m); });
+		let done = false;
+		let finish = function(settle, v) {
+			if (done) {
+				return;
+			}
+			done = true;
+			clearTimeout(timer);
+			signal?.removeEventListener('abort', silent);
+			s.close();
+			settle(v);
+		};
+		let silent = function() { finish(resolve, null); };
+		let timer = setTimeout(silent, timeoutMs ?? ANSWER_TIMEOUT_MS);
+		signal?.addEventListener('abort', silent);
+		s.once('error', function(e) { finish(reject, e); });
+		s.once('message', function(m) { finish(resolve, m); });
 		s.send(buffer, port, address ?? '127.0.0.1');
 	});
 }
 
-function tcpExchange(port, buffer, timeoutMs, address) {
+function tcpExchange(port, buffer, timeoutMs, address, signal) {
 	return new Promise(function(resolve, reject) {
 		let chunks = [];
 		let done = false;
@@ -101,11 +136,14 @@ function tcpExchange(port, buffer, timeoutMs, address) {
 			}
 			done = true;
 			clearTimeout(timer);
+			signal?.removeEventListener('abort', silent);
 			c.destroy();
 			resolve(v);
 		};
-		let timer = setTimeout(function() { finish(null); }, timeoutMs ?? 400);
-		c.once('error', function(e) { if (! done) { done = true; clearTimeout(timer); reject(e); } });
+		let silent = function() { finish(null); };
+		let timer = setTimeout(silent, timeoutMs ?? ANSWER_TIMEOUT_MS);
+		signal?.addEventListener('abort', silent);
+		c.once('error', function(e) { if (! done) { done = true; clearTimeout(timer); signal?.removeEventListener('abort', silent); reject(e); } });
 		c.on('connect', function() {
 			let len = Buffer.alloc(2);
 			len.writeUInt16BE(buffer.length);
@@ -126,7 +164,7 @@ function tcpExchange(port, buffer, timeoutMs, address) {
 // raw bytes in .raw), or to null when the server stays silent.
 async function dnsQuery(port, name, type, opts) {
 	let q = buildQuery(name, type, opts);
-	let raw = await (opts?.tcp ? tcpExchange : udpExchange)(port, q, opts?.timeoutMs, opts?.address);
+	let raw = await (opts?.tcp ? tcpExchange : udpExchange)(port, q, opts?.timeoutMs, opts?.address, opts?.signal);
 	if (raw === null) {
 		return null;
 	}
@@ -320,22 +358,30 @@ async function startStack(opts) {
 	};
 }
 
-// The rate limit counters of a name server are cleared once a second.
-// Uses up the current second and returns right after the first answer
-// of the next one, so that a burst sent after this falls within one
-// counting period. That first answer is counted in the new period.
-async function startOfRatePeriod(query) {
-	for (let i = 0; i < 2000; i++) {
-		if ((await query(40)) === null) {
-			break;
+// Sends a DNS query with send(opts), where opts are options for
+// dnsQuery(), and tells whether it was answered. A query that the rate
+// limit drops shows at once in the counters that stats() returns, so
+// there is no short timeout, which an answer could miss on a busy
+// machine. The rate limit counts over periods of a second: a test
+// that counts on several queries falling in one period stops the
+// clock with t.mock.timers.
+async function answered(stats, send) {
+	let before = stats().dropped.rateLimited;
+	let ac = new AbortController();
+	let reply = send({ signal: ac.signal }).then((r) => (r !== null));
+	let dropped = (async function() {
+		while (! ac.signal.aborted) {
+			if (stats().dropped.rateLimited > before) {
+				return false;
+			}
+			await new Promise((r) => setTimeout(r, 5));
 		}
+	})();
+	try {
+		return await Promise.race([ reply, dropped ]);
+	} finally {
+		ac.abort();
 	}
-	for (let i = 0; i < 200; i++) {
-		if ((await query(15)) !== null) {
-			return;
-		}
-	}
-	throw new Error('The rate limit never opened again');
 }
 
 // The records of a host as they are dumped: every record type is
@@ -424,9 +470,26 @@ async function waitFor(fn, timeoutMs) {
 	}
 }
 
+// Waits until a server accepts connections on the Unix domain socket,
+// or until the program h, if given, has exited. The socket file is
+// there a moment before the server listens on it, so seeing the file
+// is not enough.
+async function waitForSocket(socketPath, h, timeoutMs) {
+	await waitFor(function() {
+		if (h?.exited) {
+			return true;
+		}
+		return new Promise(function(resolve) {
+			let c = net.connect(socketPath);
+			c.once('connect', function() { c.destroy(); resolve(true); });
+			c.once('error', function() { resolve(false); });
+		});
+	}, timeoutMs ?? 10000);
+}
+
 module.exports = {
 	ROOT, LIB, CLI, LAUNCHER, lib, Packet, TYPE, RCODE,
 	freePort, freeTcpPort, freeUdpPort,
-	buildQuery, udpExchange, tcpExchange, dnsQuery,
-	apiCall, socketCall, dohQuery, captureConsole, full, startStack, startOfRatePeriod, tmpDir, runCli, startCli, waitFor
+	buildQuery, udpExchange, tcpExchange, dnsQuery, answered,
+	apiCall, socketCall, dohQuery, captureConsole, full, startStack, tmpDir, runCli, startCli, waitFor, waitForSocket
 };

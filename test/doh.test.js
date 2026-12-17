@@ -6,8 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { once } = require('node:events');
 
-const { lib, TYPE, RCODE, dohQuery, dnsQuery, buildQuery, socketCall, apiCall, tmpDir, freePort, freeTcpPort,
-		startCli, runCli, waitFor, captureConsole } = require('./helpers');
+const { lib, TYPE, RCODE, dohQuery, dnsQuery, answered, buildQuery, socketCall, apiCall, tmpDir, freePort, freeTcpPort,
+		startCli, runCli, waitFor, waitForSocket, captureConsole } = require('./helpers');
 
 const { NameDB, DnsCore, DohServer, NameServer, ApiCore } = lib;
 
@@ -202,26 +202,18 @@ describe('DoH rate limiting and the address of the client', function() {
 		return rv;
 	}
 
-	// Starts a counting period of the rate limit with one answered query.
-	async function freshPeriod(where, headers) {
-		for (let i = 0; i < 200; i++) {
-			if ((await dohQuery(where, 'h.example.com', TYPE.A, { headers })).status === 429) {
-				break;
-			}
-		}
-		for (let i = 0; i < 200; i++) {
-			if ((await dohQuery(where, 'h.example.com', TYPE.A, { headers })).status === 200) {
-				return;
-			}
-			await new Promise((r) => setTimeout(r, 15));
-		}
-		throw new Error('The rate limit never opened again');
+	// Stops the clock for the rest of test t, so that its queries fall in
+	// one counting period of the rate limit however long they take, and
+	// starts that period with one answered query.
+	async function freshPeriod(t, where, headers) {
+		t.mock.timers.enable({ apis: [ 'Date' ], now: Date.now() + 1000 });
+		assert.equal((await dohQuery(where, 'h.example.com', TYPE.A, { headers })).status, 200);
 	}
 
-	test('a source over the limit gets 429', async function() {
+	test('a source over the limit gets 429', async function(t) {
 		let s = await startDoh({ rateLimit: 4 });
 		try {
-			await freshPeriod(s.where);
+			await freshPeriod(t, s.where);
 			assert.deepEqual(await burst(s.where, 6), [ 200, 200, 200, 429, 429, 429 ]);
 			let r = await dohQuery(s.where, 'h.example.com', TYPE.A);
 			assert.equal(r.status, 429);
@@ -232,10 +224,10 @@ describe('DoH rate limiting and the address of the client', function() {
 		}
 	});
 
-	test('without trusted proxies X-Forwarded-For is ignored', async function() {
+	test('without trusted proxies X-Forwarded-For is ignored', async function(t) {
 		let s = await startDoh({ rateLimit: 3 });
 		try {
-			await freshPeriod(s.where);
+			await freshPeriod(t, s.where);
 			let statuses = [];
 			for (let i = 0; i < 4; i++) {
 				statuses.push((await dohQuery(s.where, 'h.example.com', TYPE.A, { headers: { 'X-Forwarded-For': '203.0.113.' + i } })).status);
@@ -246,10 +238,10 @@ describe('DoH rate limiting and the address of the client', function() {
 		}
 	});
 
-	test('with one trusted proxy the client is the last address in X-Forwarded-For', async function() {
+	test('with one trusted proxy the client is the last address in X-Forwarded-For', async function(t) {
 		let s = await startDoh({ rateLimit: 2, trustedProxyHops: 1 });
 		try {
-			await freshPeriod(s.where, { 'X-Forwarded-For': '198.51.100.1' });
+			await freshPeriod(t, s.where, { 'X-Forwarded-For': '198.51.100.1' });
 			assert.deepEqual(await burst(s.where, 3, { 'X-Forwarded-For': '198.51.100.1' }), [ 200, 429, 429 ]);
 			assert.deepEqual(await burst(s.where, 3, { 'X-Forwarded-For': '198.51.100.2' }), [ 200, 200, 429 ], 'another client has its own limit');
 			assert.deepEqual(await burst(s.where, 2, { 'X-Forwarded-For': '198.51.100.3, 198.51.100.1' }), [ 429, 429 ], 'what is further left does not count');
@@ -259,11 +251,11 @@ describe('DoH rate limiting and the address of the client', function() {
 		}
 	});
 
-	test('with two trusted proxies it is the second address from the right', async function() {
+	test('with two trusted proxies it is the second address from the right', async function(t) {
 		let s = await startDoh({ rateLimit: 2, trustedProxyHops: 2 });
 		try {
 			let h = (client) => ({ 'X-Forwarded-For': 'forged, ' + client + ', 10.0.0.1' });
-			await freshPeriod(s.where, h('198.51.100.1'));
+			await freshPeriod(t, s.where, h('198.51.100.1'));
 			assert.deepEqual(await burst(s.where, 2, h('198.51.100.1')), [ 200, 429 ]);
 			assert.deepEqual(await burst(s.where, 3, h('198.51.100.2')), [ 200, 200, 429 ]);
 			assert.deepEqual(await burst(s.where, 3, { 'X-Forwarded-For': '198.51.100.3, 10.0.0.1, 10.0.0.2' }), [ 200, 200, 429 ], 'the address is taken by its place, not by what the others are');
@@ -272,10 +264,10 @@ describe('DoH rate limiting and the address of the client', function() {
 		}
 	});
 
-	test('a header that is missing, too short or not an address leaves the peer as the client', async function() {
+	test('a header that is missing, too short or not an address leaves the peer as the client', async function(t) {
 		let s = await startDoh({ rateLimit: 3, trustedProxyHops: 2 });
 		try {
-			await freshPeriod(s.where);
+			await freshPeriod(t, s.where);
 			let statuses = [];
 			statuses.push((await dohQuery(s.where, 'h.example.com', TYPE.A)).status);
 			statuses.push((await dohQuery(s.where, 'h.example.com', TYPE.A, { headers: { 'X-Forwarded-For': '198.51.100.1' } })).status);
@@ -287,10 +279,10 @@ describe('DoH rate limiting and the address of the client', function() {
 		}
 	});
 
-	test('an address may come with a port or in brackets', async function() {
+	test('an address may come with a port or in brackets', async function(t) {
 		let s = await startDoh({ rateLimit: 2, trustedProxyHops: 1 });
 		try {
-			await freshPeriod(s.where, { 'X-Forwarded-For': '198.51.100.1' });
+			await freshPeriod(t, s.where, { 'X-Forwarded-For': '198.51.100.1' });
 			assert.deepEqual(await burst(s.where, 2, { 'X-Forwarded-For': '198.51.100.1:4711' }), [ 200, 429 ], 'the same client as without the port');
 			await burst(s.where, 2, { 'X-Forwarded-For': '2001:db8:1:2::1' });
 			assert.deepEqual(await burst(s.where, 2, { 'X-Forwarded-For': '[2001:db8:1:2::99]:4711' }), [ 429, 429 ], 'the same /64 as the plain address');
@@ -299,7 +291,7 @@ describe('DoH rate limiting and the address of the client', function() {
 		}
 	});
 
-	test('the limit and the counters are shared with the DNS port when the core is', async function() {
+	test('the limit and the counters are shared with the DNS port when the core is', async function(t) {
 		let db = database();
 		let core = new DnsCore({ nameDB: db, rateLimit: 3 });
 		let port = await freePort();
@@ -307,10 +299,11 @@ describe('DoH rate limiting and the address of the client', function() {
 		let doh = new DohServer({ core, port });
 		await Promise.all([ once(dns, 'ready'), once(doh, 'ready') ]);
 		try {
-			await freshPeriod({ port });
-			let results = [ (await dnsQuery(port, 'h.example.com', TYPE.A, { timeoutMs: 40 })) !== null,
+			await freshPeriod(t, { port });
+			let viaDns = () => answered(() => core.stats(), (o) => dnsQuery(port, 'h.example.com', TYPE.A, o));
+			let results = [ await viaDns(),
 							(await dohQuery({ port }, 'h.example.com', TYPE.A)).status,
-							(await dnsQuery(port, 'h.example.com', TYPE.A, { timeoutMs: 40 })) !== null,
+							await viaDns(),
 							(await dohQuery({ port }, 'h.example.com', TYPE.A)).status ];
 			assert.deepEqual(results, [ true, 200, false, 429 ]);
 			assert.ok(dns.stats().queries >= 5, 'queries over HTTP are in the counters of the core');
@@ -368,7 +361,7 @@ describe('DohServer', function() {
 		}
 	});
 
-	test('can listen on a Unix domain socket, which is removed at close', async function() {
+	test('can listen on a Unix domain socket, which is removed at close', async function(t) {
 		let dir = tmpDir();
 		let sock = path.join(dir, 'doh.sock');
 		let s = await startDoh({ socket: sock, rateLimit: 2 });
@@ -377,6 +370,8 @@ describe('DohServer', function() {
 			assert.equal(fs.statSync(sock).mode & 0o777, 0o666, 'any local proxy may connect by default');
 			let r = await dohQuery({ socket: sock }, 'h.example.com', TYPE.A, { method: 'POST' });
 			assert.deepEqual([ r.status, r.packet.answers.length ], [ 200, 2 ]);
+			// With the clock stopped all the requests fall in one second.
+			t.mock.timers.enable({ apis: [ 'Date' ], now: Date.now() + 1000 });
 			let statuses = [];
 			for (let i = 0; i < 6; i++) {
 				statuses.push((await dohQuery({ socket: sock }, 'h.example.com', TYPE.A)).status);
@@ -414,7 +409,7 @@ describe('--doh', function() {
 			await h.stop('SIGKILL');
 			fs.rmSync(dir, { recursive: true, force: true });
 		});
-		await waitFor(() => (h.exited || fs.existsSync(sock)));
+		await waitForSocket(sock, h);
 		assert.equal(h.exited, false, h.stderr);
 		assert.equal((await socketCall(sock, '/domain', { domain: 'example.com' })).status, 200);
 		assert.equal((await socketCall(sock, '/host', { host: 'h.example.com', a: '1.2.3.4' })).status, 200);
@@ -451,7 +446,7 @@ describe('--doh', function() {
 		let s = await start(t, () => [], { TR_DDNS_OPT_DOH: 'true', TR_DDNS_OPT_DOH_SOCKET: path.join(require('node:os').tmpdir(), 'tr-ddns-doh-' + process.pid + '.sock'),
 										   TR_DDNS_OPT_DOH_SOCKET_MODE: '660', TR_DDNS_OPT_DOH_TRUSTED_PROXY_HOPS: '1', TR_DDNS_OPT_DNS_RATE_LIMIT: '2' });
 		let sock = path.join(require('node:os').tmpdir(), 'tr-ddns-doh-' + process.pid + '.sock');
-		await waitFor(() => fs.existsSync(sock));
+		await waitForSocket(sock, s.h);
 		assert.equal(fs.statSync(sock).mode & 0o777, 0o660);
 		let statuses = [];
 		for (let i = 0; i < 6; i++) {

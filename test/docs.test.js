@@ -118,8 +118,10 @@ async function runDig(line, dnsPort) {
 	}
 	assert.equal(words.length, 2, 'name and type expected in: ' + line);
 	assert.ok(Object.hasOwn(TYPE, words[1]), 'unknown type in: ' + line);
-	let r = await dnsQuery(dnsPort, words[0], TYPE[words[1]], { tcp, timeoutMs: 300 });
-	if (/^no answer/.test(comment)) {
+	// Silence is waited for a moment, an answer as long as it takes.
+	let silent = /^no answer/.test(comment);
+	let r = await dnsQuery(dnsPort, words[0], TYPE[words[1]], { tcp, timeoutMs: (silent ? 300 : undefined) });
+	if (silent) {
 		assert.equal(r, null, line);
 		return;
 	}

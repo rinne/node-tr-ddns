@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { TYPE, LAUNCHER, startOfRatePeriod, runCli, startCli, tmpDir, freePort, freeTcpPort, apiCall, dnsQuery, waitFor, full } = require('./helpers');
+const { TYPE, LAUNCHER, runCli, startCli, tmpDir, freePort, freeTcpPort, apiCall, dnsQuery, waitFor, full } = require('./helpers');
 
 function readJson(fn) {
 	return JSON.parse(fs.readFileSync(fn, 'utf8'));
@@ -437,17 +437,19 @@ describe('server started from the command line', function() {
 
 	test('--dns-rate-limit limits the queries of one source', async function(t) {
 		let s = await startServer(t, { hosts: [], domains: [ { name: 'example.com' } ] }, [ '--dns-rate-limit=3' ]);
-		await startOfRatePeriod((ms) => dnsQuery(s.dnsPort, 'example.com', TYPE.SOA, { timeoutMs: ms }));
-		// One query of this second has been answered already.
-		let answered = 0;
-		for (let i = 0; i < 7; i++) {
-			if ((await dnsQuery(s.dnsPort, 'example.com', TYPE.SOA, { timeoutMs: 40 })) !== null) {
-				answered++;
-			}
-		}
-		assert.equal(answered, 2);
-		let d = (await apiCall(s.base, '/stats')).body.data;
-		assert.ok(d.dns.dropped.rateLimited >= 5);
+		// Ten queries sent at once fall in one counting period of a second,
+		// or in two on a busy machine, so three to six of them are answered.
+		// The counters of the server tell when all of them have arrived.
+		let ac = new AbortController();
+		let replies = Array.from({ length: 10 }, () => dnsQuery(s.dnsPort, 'example.com', TYPE.SOA, { timeoutMs: 10000, signal: ac.signal }));
+		let d = await waitFor(async function() {
+			let dns = (await apiCall(s.base, '/stats')).body.data.dns;
+			return ((dns.answered + dns.dropped.rateLimited) === 10) ? dns : false;
+		}, 10000);
+		ac.abort();
+		await Promise.all(replies);
+		assert.ok((d.answered >= 3) && (d.answered <= 6), 'answered ' + d.answered);
+		assert.equal(d.dropped.rateLimited, 10 - d.answered);
 	});
 
 	test('entries with unusable values in the configuration file are skipped with a warning', async function(t) {

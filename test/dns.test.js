@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const dgram = require('node:dgram');
 
-const { lib, Packet, TYPE, RCODE, startStack, startOfRatePeriod, freePort, captureConsole, dnsQuery, buildQuery } = require('./helpers');
+const { lib, Packet, TYPE, RCODE, startStack, answered, freePort, captureConsole, dnsQuery, buildQuery } = require('./helpers');
 
 describe('DNS server', function() {
 
@@ -95,7 +95,7 @@ describe('DNS server', function() {
 
 			test('answers query types it has no data for', async function() {
 				for (let type of [ TYPE.HTTPS, TYPE.SVCB, TYPE.DS, 99, 65280 ]) {
-					let r = await s.query('h.example.com', type, { tcp, timeoutMs: 250 });
+					let r = await s.query('h.example.com', type, { tcp });
 					assert.notEqual(r, null, 'type ' + type);
 					assert.equal(r.header.rcode, RCODE.NOERROR);
 					assert.equal(r.answers.length, 0);
@@ -111,7 +111,7 @@ describe('DNS server', function() {
 
 			test('answers a served name that is not a valid host name', async function() {
 				for (let name of [ 'bad_label.x.example.com', '-x.example.com', 'a b.example.com' ]) {
-					let r = await s.query(name, TYPE.A, { tcp, timeoutMs: 250 });
+					let r = await s.query(name, TYPE.A, { tcp });
 					assert.notEqual(r, null, name);
 					assert.equal(r.header.rcode, RCODE.NXDOMAIN, name);
 					assert.equal(r.answers.length, 0);
@@ -411,20 +411,20 @@ describe('DNS server on several addresses', function() {
 
 describe('DNS rate limiting', function() {
 
-	test('queries over the limit from one source are not answered', async function() {
+	test('queries over the limit from one source are not answered', async function(t) {
 		let s = await startStack({ dns: { rateLimit: 5 } });
 		try {
 			s.db.addDomain('example.com');
 			s.db.set('h.example.com', { a: '1.2.3.4' });
-			await startOfRatePeriod((ms) => s.query('h.example.com', TYPE.A, { timeoutMs: ms }));
-			// One query of this second has been answered already.
+			// With the clock stopped all the queries fall in one second.
+			t.mock.timers.enable({ apis: [ 'Date' ], now: Date.now() });
 			let results = [];
 			for (let i = 0; i < 10; i++) {
-				results.push(await s.query('h.example.com', TYPE.A, { timeoutMs: 40, tcp: ((i % 2) === 1) }));
+				results.push(await answered(() => s.ns.stats(), (o) => s.query('h.example.com', TYPE.A, Object.assign({ tcp: ((i % 2) === 1) }, o))));
 			}
-			assert.deepEqual(results.map((r) => (r !== null)), [ true, true, true, true, false, false, false, false, false, false ]);
-			assert.ok(s.ns.stats().dropped.rateLimited >= 6);
-			await new Promise((r) => setTimeout(r, 1100));
+			assert.deepEqual(results, [ true, true, true, true, true, false, false, false, false, false ]);
+			assert.equal(s.ns.stats().dropped.rateLimited, 5);
+			t.mock.timers.tick(1000);
 			assert.notEqual(await s.query('h.example.com', TYPE.A), null, 'answers again in the next second');
 		} finally {
 			await s.close();
@@ -591,7 +591,7 @@ describe('DnsCore', function() {
 		assert.equal(lib.DnsCore.DEFAULT_RATE_LIMIT, 500);
 	});
 
-	test('one core can serve several servers, which then share the limit and the counters', async function() {
+	test('one core can serve several servers, which then share the limit and the counters', async function(t) {
 		let shared = new lib.DnsCore({ nameDB: db, rateLimit: 3 });
 		let portA = await freePort();
 		let portB = await freePort();
@@ -599,13 +599,13 @@ describe('DnsCore', function() {
 		let b = new lib.NameServer({ core: shared, tcp: true, tcpListenPort: portB, tcpListenAddress: '127.0.0.1' });
 		await Promise.all([ once(a, 'ready'), once(b, 'ready') ]);
 		try {
-			await startOfRatePeriod((ms) => dnsQuery(portA, 'h.example.com', TYPE.A, { timeoutMs: ms }));
-			// One query of this second has been answered already.
+			// With the clock stopped all the queries fall in one second.
+			t.mock.timers.enable({ apis: [ 'Date' ], now: Date.now() });
 			let results = [];
-			for (let [ port, tcp ] of [ [ portA, false ], [ portB, true ], [ portA, false ], [ portB, true ] ]) {
-				results.push((await dnsQuery(port, 'h.example.com', TYPE.A, { tcp, timeoutMs: 40 })) !== null);
+			for (let [ port, tcp ] of [ [ portA, false ], [ portB, true ], [ portA, false ], [ portB, true ], [ portA, false ] ]) {
+				results.push(await answered(() => shared.stats(), (o) => dnsQuery(port, 'h.example.com', TYPE.A, Object.assign({ tcp }, o))));
 			}
-			assert.deepEqual(results, [ true, true, false, false ]);
+			assert.deepEqual(results, [ true, true, true, false, false ]);
 			assert.deepEqual(a.stats(), b.stats());
 			assert.throws(() => new lib.NameServer({ core: {}, udp: true }), /DnsCore/);
 		} finally {
